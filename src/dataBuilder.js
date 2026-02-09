@@ -1,4 +1,3 @@
-const ComlinkStub = require('@swgoh-utils/comlink');
 const { mkdirp } = require('mkdirp')
 const fs = require('fs');
 const path = require('path');
@@ -11,7 +10,6 @@ const statEnumMap = require('./statEnumMap.json');
 const statEnum = {};
 const localizationMap = {};
 const ZIP_FILE = path.join(__dirname, `statCalcData.zip`);
-const INCLUDE_PVE_UNITS = false;
 
 for (const [key, value] of Object.entries(statEnumMap)) {
   if (value.tableKey) {
@@ -76,17 +74,28 @@ module.exports = class DataBuilder {
     this.dataPath = options.dataPath;
     this.gameData = {};
     this.zipGameData = (options.zipGameData && options.zipGameData === "true") ? true : false;
-    this.useSegments = (options.useSegments && options.useSegments === "true") ? true : false;
-    this.useUnzip = (options.useUnzip && options.useUnzip === "true") ? true : false;
 
-    this.clientStub = new ComlinkStub({
-      url: options.url || 'http://localhost:3000',
-      accessKey: options.accessKey || '',
-      secretKey: options.secretKey || ''
-    });
+    // Select data source based on DATA_SOURCE env var
+    const dataSource = options.dataSource || 'comlink';
 
-    this.updateInterval = options.updateInterval || 5; // in minutes
+    if (dataSource === 'github') {
+      const GitHubDataSource = require('./dataSources/GitHubDataSource');
+      this.dataSource = new GitHubDataSource({
+        updateInterval: options.updateInterval || 5
+      });
+    } else {
+      const ComlinkDataSource = require('./dataSources/ComlinkDataSource');
+      this.dataSource = new ComlinkDataSource({
+        updateInterval: options.updateInterval || 5,
+        url: options.url,
+        accessKey: options.accessKey,
+        secretKey: options.secretKey,
+        useSegments: options.useSegments,
+        useUnzip: options.useUnzip
+      });
+    }
 
+    this.updateInterval = this.dataSource.updateInterval;
     this._version = {};
   }
 
@@ -202,7 +211,8 @@ module.exports = class DataBuilder {
     let version;
 
     try {
-      version = await this.clientStub.getMetaData();
+      const rawMetadata = await this.dataSource.fetchMetadata();
+      version = this.dataSource.normalizeMetadata(rawMetadata);
       this._enablePolling(callback, version);
     } catch(error) {
       throw(error);
@@ -246,7 +256,8 @@ module.exports = class DataBuilder {
     let version = { latestGamedataVersion, latestLocalizationBundleVersion };
     this._updaterInterval = setInterval(async () => {
       try {
-        const newVersion = await self.clientStub.getMetaData();
+        const rawMetadata = await self.dataSource.fetchMetadata();
+        const newVersion = self.dataSource.normalizeMetadata(rawMetadata);
 
         self._handleVersionNotification(version, newVersion, callback);
       } catch(error) {
@@ -296,51 +307,11 @@ module.exports = class DataBuilder {
     try {
       console.log(`Updating game data to version ${versionString}...`);
 
-      let gameData;
-      if (this.useSegments) {
-        const { GameDataSegment } = await this.clientStub.getEnums();
-
-        const collections = [
-          'equipment',
-          'relicTierDefinition',
-          'skill',
-          'statModSet',
-          'statProgression',
-          'table',
-          'units',
-          'xpTable'
-        ];
-
-        gameData = {};
-
-        const segments = Object.entries(GameDataSegment);
-        let found = 0;
-        for (let i = 0; i < segments.length - 1; i++) {
-          const [key, val] = segments[i];
-
-          if (!val) continue;
-          const data = await this.clientStub.getGameData(versionString, INCLUDE_PVE_UNITS, val);
-
-          for (const collection of collections) {
-            if (!gameData[collection] && data[collection] && data[collection].length > 0) {
-              console.log(`Found ${collection} in segment ${val}`);
-              gameData[collection] = data[collection];
-              found++;
-            }
-          }
-
-          if (found === collections.length) {
-            console.log(`Found all data collections by segment ${val}, no need to continue`);
-          }
-        }
-      } else {
-        console.log(`Fetching game data without using segments parameter`);
-        gameData = await this.clientStub.getGameData(versionString, INCLUDE_PVE_UNITS);
-      }
+      const rawGameData = await this.dataSource.fetchGameData(versionString);
 
       this._version.game = versionString;
 
-      this.gameData = buildData(gameData);
+      this.gameData = buildData(rawGameData);
       await this.writeFile('gameData', this.gameData);
     } catch(error) {
       throw(error);
@@ -350,8 +321,7 @@ module.exports = class DataBuilder {
   async updateLocalizationBundle(versionString) {
     try {
       console.log(`Updating localization to version ${versionString}...`);
-      const unzip = this.useUnzip;
-      let localizationBundle = await this.clientStub.getLocalizationBundle(versionString, unzip);
+      let localizationBundle = await this.dataSource.fetchLocalizationBundle(versionString);
       this._version.language = versionString;
       this._version.languages = [];
 
@@ -362,19 +332,14 @@ module.exports = class DataBuilder {
       }
       await this.writeFile('statEnum', statEnums);
 
-      if (!unzip) {
-        const zipped = await (new JSZip())
-          .loadAsync(Buffer.from(localizationBundle.localizationBundle, 'base64'), { base64:true });
-        localizationBundle = Object.entries(zipped.files);
-      } else {
-        localizationBundle = Object.entries(localizationBundle);
-      }
-
       // iterate languages
       for (let [language, content] of localizationBundle) {
         let langMap;
 
-        if (!unzip) {
+        // Check if content is a zip entry (has nodeStream method) or plain text
+        if (typeof content === 'string') {
+          langMap = processFileContentsByLine(content);
+        } else if (content.nodeStream) {
           const fileStream = content.nodeStream();
           langMap = await processStreamByLine(fileStream);
         } else {
@@ -382,7 +347,7 @@ module.exports = class DataBuilder {
         }
 
         if (Object.keys(langMap).length > 0) {
-          const lang = language.replace(/(Loc_)|(.txt)/gi,'');
+          const lang = language.replace(/(Loc_)|(.txt)|(.json)/gi,'');
           const langName = `${lang.toLocaleLowerCase()}`;
           await this.writeFile(langName, langMap);
           this._version.languages.push(langName);
@@ -397,20 +362,14 @@ module.exports = class DataBuilder {
     try {
       let updated = false;
       let metaData;
-      let enums;
       if (!gameVersion || !localizationVersion) {
-        metaData = await this.clientStub.getMetaData();
+        const rawMetadata = await this.dataSource.fetchMetadata();
+        metaData = this.dataSource.normalizeMetadata(rawMetadata);
         gameVersion = metaData.latestGamedataVersion;
         localizationVersion = metaData.latestLocalizationBundleVersion;
       }
       const shouldUpdateGameData = this.gameDataNeedsUpdate(gameVersion, force);
       const shouldUpdateLocalization = this.localizationNeedsUpdate(localizationVersion, force);
-
-      if (!metaData && (shouldUpdateGameData || shouldUpdateLocalization)) {
-        metaData = await this.clientStub.getMetaData();
-        enums = await this.clientStub.getEnums();
-        const formattedData = buildMetaData(metaData);
-      }
 
       if (shouldUpdateGameData) {
         await this.updateGameData(gameVersion);

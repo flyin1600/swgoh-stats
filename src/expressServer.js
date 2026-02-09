@@ -12,6 +12,7 @@ const dataPath = process.env.DATA_PATH || 'statCalcData';
 
 const dataBuilder = new DataBuilder({
   dataPath: dataPath,
+  dataSource: process.env.DATA_SOURCE,
   updateInterval: process.env.UPDATE_INTERVAL,
   url: process.env.CLIENT_URL,
   accessKey: process.env.ACCESS_KEY,
