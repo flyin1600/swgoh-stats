@@ -12,6 +12,7 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - CLIENT_URL - the url of the swgoh-comlink service to use for building the game data
 - DATA_PATH - used to set the directory where game data assets are stored. When run as a docker container, this should be defined as a volume with an absolute path on the local host, such as `-v $(pwd)/statCalcData:/app/statCalcData`.  The default value is the `statCalcData` directory in the current working directory, which in docker is `/app`.
 - UPDATE_INTERVAL - how often to check for game data updates, in minutes.  Defaults to 5 minutes.
+- ON_DEMAND_UPDATE_COOLDOWN - minimum time between on-demand updates in milliseconds when missing units are detected. Defaults to 30000 (30 seconds). This prevents excessive updates when multiple requests arrive for units not yet in the cached game data.
 - MAX_LEVEL - defaults to 85
 - MAX_GEAR_LEVEL - defaults to 13
 - MAX_MOD_PIPS - defaults to 6
