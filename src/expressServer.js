@@ -40,6 +40,20 @@ const MAX_MOD_LEVEL = process.env.MAX_MOD_LEVEL || 15;
 const MAX_MOD_TIER = process.env.MAX_MOD_TIER || 5;
 
 let gameData;
+
+async function checkAndUpdateUnit(baseID) {
+  if (!gameData.unitData || !gameData.unitData[baseID]) {
+    const result = await dataBuilder.checkAndUpdateMissingUnit(baseID);
+    if (result.updated && result.hasUnit) {
+      // Update was triggered and unit now exists
+      statCalculator.setGameData(gameData);
+      return { found: true, wasUpdated: true };
+    }
+    return { found: result.hasUnit, wasUpdated: result.updated, reason: result.reason };
+  }
+  return { found: true, wasUpdated: false };
+}
+
 const MAX_VALUES = {
   char: {
     rarity: MAX_RARITY,
@@ -209,85 +223,158 @@ router.post('/api', (req, res, next) => {
 // return stats for all characters in roster
 router.post('/api/characters', async (req, res, next) => {
   let promises = [];
+  const failed = [];
+
+  async function addRosterCalcPromises(promiseArray, roster, options, failedArray) {
+    // Collect missing units
+    const missingUnits = [];
+
+    for (const unit of roster) {
+      if (!gameData.unitData || !gameData.unitData[unit.defId]) {
+        missingUnits.push(unit.defId);
+      }
+    }
+
+    // Trigger update if we have missing units
+    if (missingUnits.length > 0) {
+      console.log(`Found ${missingUnits.length} missing units, triggering update`);
+      // Just trigger one update check - it updates all game data
+      await dataBuilder.checkAndUpdateMissingUnit(missingUnits[0]);
+      statCalculator.setGameData(gameData);
+    }
+
+    // Now process units
+    for (const unit of roster) {
+      if (!gameData.unitData || !gameData.unitData[unit.defId]) {
+        failedArray.push({ defId: unit.defId, reason: 'not_found_after_update' });
+        continue;
+      }
+
+      if (gameData.unitData[unit.defId].combatType == 1) {
+        promiseArray.push(new Promise((resolve, reject) => {
+          unit.stats = statCalculator.calcCharStats(unit, options);
+          resolve(unit);
+        }));
+      }
+    }
+  }
+
   try {
     switch (req.rosterType) {
       case rosterType.P_ROSTER:
-        addRosterCalcPromises(promises, req.body, req.options);
+        await addRosterCalcPromises(promises, req.body, req.options, failed);
         break;
       case rosterType.PLAYER:
-        req.body.forEach( player => addRosterCalcPromises(promises, player.roster, req.options) );
+        for (const player of req.body) {
+          await addRosterCalcPromises(promises, player.roster, req.options, failed);
+        }
         break;
       default:
         res.status(400);
-        return next( new Error('Unsupported object type') );
+        return next(new Error('Unsupported object type'));
     }
-    for (let i = promises.length-1; i >= 0; i--) {
+
+    for (let i = promises.length - 1; i >= 0; i--) {
       await promises[i];
     }
+
     res.roster = req.body;
     res.count = promises.length;
+    res.failed = failed;
     next();
   } catch (e) {
-    next( new Error(`Error parsing stats:\n${e.message}`) );
-  }
-
-  function addRosterCalcPromises(promiseArray, roster, options) {
-    roster.forEach( unit => {
-      if (gameData.unitData[unit.defId].combatType == 1) {
-        promiseArray.push(new Promise( (resolve, reject) => {
-          unit.stats = statCalculator.calcCharStats(unit, options);
-          resolve(unit);
-        }) );
-      }
-    });
+    next(new Error(`Error parsing stats:\n${e.message}`));
   }
 });
 
 // return stats for all ships in roster
 router.post('/api/ships', async (req, res, next) => {
   let promises = [];
+  const failed = [];
+
+  async function addRosterCalcPromises(promiseArray, roster, options, failedArray) {
+    // Collect missing units
+    const missingUnits = [];
+
+    for (const unit of roster) {
+      if (!gameData.unitData || !gameData.unitData[unit.defId]) {
+        missingUnits.push(unit.defId);
+      }
+    }
+
+    // Trigger update if we have missing units
+    if (missingUnits.length > 0) {
+      console.log(`Found ${missingUnits.length} missing units, triggering update`);
+      // Just trigger one update check - it updates all game data
+      await dataBuilder.checkAndUpdateMissingUnit(missingUnits[0]);
+      statCalculator.setGameData(gameData);
+    }
+
+    // Now process units
+    let crew = {};
+    roster.forEach(unit => crew[unit.defId] = unit);
+
+    for (const unit of roster) {
+      if (!gameData.unitData || !gameData.unitData[unit.defId]) {
+        failedArray.push({ defId: unit.defId, reason: 'not_found_after_update' });
+        continue;
+      }
+
+      if (gameData.unitData[unit.defId].combatType == 2) {
+        promiseArray.push(new Promise((resolve, reject) => {
+          unit.stats = statCalculator.calcShipStats(unit, gameData.unitData[unit.defId].crew.map(id => crew[id]), options);
+          resolve(unit);
+        }));
+      }
+    }
+  }
+
   try {
     switch (req.rosterType) {
       case rosterType.P_ROSTER:
-        addRosterCalcPromises(promises, req.body, req.options);
+        await addRosterCalcPromises(promises, req.body, req.options, failed);
         break;
       case rosterType.PLAYER:
-        req.body.forEach( player => addRosterCalcPromises(promises, player.roster, req.options) );
+        for (const player of req.body) {
+          await addRosterCalcPromises(promises, player.roster, req.options, failed);
+        }
         break;
       default:
         res.status(400);
-        return next( new Error('Unsupported object format') );
+        return next(new Error('Unsupported object format'));
     }
-    for (let i = promises.length-1; i >= 0; i--) {
+
+    for (let i = promises.length - 1; i >= 0; i--) {
       await promises[i];
     }
+
     res.roster = req.body;
     res.count = promises.length;
+    res.failed = failed;
     next();
   } catch (e) {
-    return next( new Error(`Error parsing stats:\n${e.message}`) );
-  }
-
-  function addRosterCalcPromises(promiseArray, roster, options) {
-    let crew = {};
-    roster.forEach( unit => crew[ unit.defId ] = unit );
-    roster.forEach( unit => {
-      if (gameData.unitData[unit.defId].combatType == 2) {
-        promiseArray.push(new Promise( (resolve, reject) => {
-          unit.stats = statCalculator.calcShipStats(unit, gameData.unitData[unit.defId].crew.map(id => crew[id]), options);
-          resolve(unit);
-        }) );
-      }
-    });
+    return next(new Error(`Error parsing stats:\n${e.message}`));
   }
 });
 
 // Send response and report log of request
 //   -res.roster = processed object to send
 //   -res.count = count of processed units in res.roster
+//   -res.failed = array of failed units (if any)
 //   -res.error = object with error data if request errored -- expected format like { code: errorCode, err: error object}
 router.post(['/api','/api/characters','/api/ships'], async (req, res, next) => {
-  res.json(res.roster);
+  const response = res.roster;
+
+  // Include failure information if any units failed
+  if (res.failed && res.failed.length > 0) {
+    response._metadata = {
+      processed: res.count,
+      failed: res.failed.length,
+      failures: res.failed
+    };
+  }
+
+  res.json(response);
   res.timestamp = new Date();
   let calcTime = res.timestamp - req.calcTime;
   req.log = `${decodeURI(req.originalUrl)} processed ${res.count} unit${res.count == 1 ? '':'s'} in ${req.rosterType} format.\n\t${res.timestamp - req.timestamp} - ${calcTime} - ${calcTime / res.count}`;
@@ -300,11 +387,17 @@ router.post(['/api','/api/characters','/api/ships'], async (req, res, next) => {
 // *****************************
 
 // Confirm that requested 'baseID' is a valid unit ID, throw error if not.
-router.param('baseID', (req, res, next) => {
-  if (!gameData.unitData[ req.params.baseID ]) {
-    res.status(403);
-    throw new Error(`${req.params.baseID} is not a valid/known unit ID`);
+router.param('baseID', async (req, res, next) => {
+  const result = await checkAndUpdateUnit(req.params.baseID);
+
+  if (!result.found) {
+    res.status(404);
+    throw new Error(
+      `${req.params.baseID} is not a valid/known unit ID ` +
+      `(game data version: ${dataBuilder._version.game || 'unknown'})`
+    );
   }
+
   next();
 });
 
@@ -455,3 +548,5 @@ module.exports.listenForUpdates = async () => {
     throw(error);
   }
 };
+
+module.exports.dataBuilder = dataBuilder;
