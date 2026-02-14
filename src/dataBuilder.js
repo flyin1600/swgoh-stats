@@ -6,6 +6,7 @@ const util = require('util');
 const JSZip = require('jszip');
 const { createInterface } = require('readline');
 const { once } = require('events');
+const { Mutex } = require('async-mutex');
 const pipeline = util.promisify(require('stream').pipeline);
 const statEnumMap = require('./statEnumMap.json');
 const statEnum = {};
@@ -88,6 +89,12 @@ module.exports = class DataBuilder {
     this.updateInterval = options.updateInterval || 5; // in minutes
 
     this._version = {};
+
+    // Mutex and on-demand update tracking
+    this._updateMutex = new Mutex();
+    this._lastOnDemandUpdate = 0;
+    this._onDemandUpdateCooldown = process.env.ON_DEMAND_UPDATE_COOLDOWN || 30000; // 30 seconds
+    this._pendingUnitChecks = new Map(); // baseID -> Promise
   }
 
   getLanguages() {
@@ -261,19 +268,21 @@ module.exports = class DataBuilder {
 
     try {
       let version = await this._updateHook(async (receivedVersion) => {
-        try {
-          updated = await this.updateCheck(receivedVersion.latestGamedataVersion, receivedVersion.latestLocalizationBundleVersion);
-        } catch(error) {
-          console.error(`Received an updated game data version, but failed to update game data: ${error.message}`);
-          callback(error);
-          return;
-        }
+        await this._updateMutex.runExclusive(async () => {
+          try {
+            updated = await this.updateCheck(receivedVersion.latestGamedataVersion, receivedVersion.latestLocalizationBundleVersion);
+          } catch(error) {
+            console.error(`Received an updated game data version, but failed to update game data: ${error.message}`);
+            callback(error);
+            return;
+          }
 
-        if (updated) {
-          callback(null, this.gameData);
-        } else {
-          console.log(`Received a version update, but didn't need to updated game data: ${receivedVersion}`);
-        }
+          if (updated) {
+            callback(null, this.gameData);
+          } else {
+            console.log(`Received a version update, but didn't need to updated game data: ${receivedVersion}`);
+          }
+        });
       });
 
       await this.updateCheck(version.latestGamedataVersion, version.latestLocalizationBundleVersion);
@@ -433,6 +442,60 @@ module.exports = class DataBuilder {
     } catch(error) {
       throw(error);
     }
+  }
+
+  async checkAndUpdateMissingUnit(baseID) {
+    // Check if unit exists
+    if (this.gameData.unitData && this.gameData.unitData[baseID]) {
+      return { updated: false, hasUnit: true };
+    }
+
+    // Rate limiting - prevent update spam
+    const now = Date.now();
+    if (now - this._lastOnDemandUpdate < this._onDemandUpdateCooldown) {
+      console.log(`Rate limit: skipping on-demand update for ${baseID} (cooldown: ${this._onDemandUpdateCooldown}ms)`);
+      return { updated: false, hasUnit: false, reason: 'rate_limited' };
+    }
+
+    // Check if update already in progress
+    if (this._pendingUnitChecks.has(baseID)) {
+      console.log(`Awaiting existing update for ${baseID}`);
+      await this._pendingUnitChecks.get(baseID);
+      return {
+        updated: false,
+        hasUnit: !!this.gameData.unitData?.[baseID],
+        reason: 'awaited_existing_update'
+      };
+    }
+
+    // Create update promise
+    const updatePromise = this._performUpdate();
+    this._pendingUnitChecks.set(baseID, updatePromise);
+
+    try {
+      await updatePromise;
+      this._lastOnDemandUpdate = now;
+      return {
+        updated: true,
+        hasUnit: !!this.gameData.unitData?.[baseID]
+      };
+    } finally {
+      this._pendingUnitChecks.delete(baseID);
+    }
+  }
+
+  async _performUpdate() {
+    return await this._updateMutex.runExclusive(async () => {
+      try {
+        console.log('On-demand update triggered');
+        const updated = await this.updateCheck();
+        console.log(`On-demand update completed, updated: ${updated}`);
+        return updated;
+      } catch (error) {
+        console.error(`On-demand update failed: ${error.message}`);
+        throw error;
+      }
+    });
   }
 
   async writeFile(fileName, jsonContents) {
